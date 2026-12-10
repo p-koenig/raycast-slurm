@@ -45,7 +45,8 @@ function detectDemoMode(): boolean {
 export const DEMO_MODE = detectDemoMode();
 
 // ---------- golden-fixture export hook (inert unless RAYCAST_SLURM_FIXTURE_LOG=1) ----------
-// scripts/export-fixtures.ts drives the real lib functions in demo mode and needs
+// The macOS app's fixture exporter (github.com/p-koenig/slurmbar,
+// scripts/export-fixtures.ts) drives the real lib functions in demo mode and needs
 // both the exact wire input and the exact command string the lib issued, without
 // re-deriving either. mockRunSsh appends them here. The same gate freezes the
 // demo clock: jobDetail derives SubmitTime/StartTime/EndTime from Date.now(), so
@@ -1103,6 +1104,152 @@ function nodeToLine(n: MockNode): string {
   return parts.join(" ");
 }
 
+// ---------- GPU dashboard ----------
+// phoenix serves the cluster-side dashboard, nimbus deliberately does not, so
+// demo mode exercises both the live-telemetry path and the allocation-only
+// fallback every other cluster takes. The JSON below is assembled to the same
+// shape the real service emits and goes through the real parser in
+// gpu-dashboard.ts, so any drift there surfaces here first.
+const DASHBOARD_HOST = "phoenix";
+
+// Utilization has to be byte-stable across runs (screenshots, golden fixtures),
+// so it is hashed from the job id and GPU index rather than drawn at random.
+function demoUtil(seed: string, lo: number, hi: number): number {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return lo + (h % (hi - lo + 1));
+}
+
+function demoGpuTotal(gres: string | undefined): number {
+  const m = /gpu:(?:[^:,]+:)?(\d+)/.exec(gres ?? "");
+  return m ? Number(m[1]) : 0;
+}
+
+function demoGpuModel(gres: string | undefined): string {
+  const m = /gpu:([^:,\d][^:,]*):\d+/.exec(gres ?? "");
+  return m ? m[1] : "gpu";
+}
+
+function demoJobGpus(tres: string): number {
+  const m = /gres\/gpu=(\d+)/.exec(tres);
+  return m ? Number(m[1]) : 0;
+}
+
+// Hand each node's GPUs out to the running jobs allocated on it, in job order,
+// then leave the remainder unallocated (job_id / user null, as the real service
+// reports them) so the "allocated-only mean" path has something to exclude.
+function buildDashboardNode(node: MockNode, jobs: MockJob[]): Record<string, unknown> {
+  const total = demoGpuTotal(node.gres);
+  const model = demoGpuModel(node.gres);
+  const memTotal = 81559;
+  const gpus: Record<string, unknown>[] = [];
+
+  let index = 0;
+  for (const j of jobs) {
+    const jobNodes = expandHostlist(j.reasonOrNodeList);
+    if (!jobNodes.includes(node.name)) continue;
+    const share = Math.max(1, Math.round(demoJobGpus(j.tres) / Math.max(1, jobNodes.length)));
+    for (let k = 0; k < share && index < total; k++, index++) {
+      const util = demoUtil(`${j.jobId}:${index}`, 41, 100);
+      gpus.push({
+        index,
+        model: `NVIDIA ${model.toUpperCase()}`,
+        util,
+        // VRAM drawn independently of utilization, so the two never read as
+        // copies of one another.
+        mem_used_mib: Math.round((memTotal * demoUtil(`vram:${j.jobId}:${index}`, 10, 97)) / 100 / 8) * 8,
+        mem_total_mib: memTotal,
+        temp_c: demoUtil(`t${j.jobId}:${index}`, 48, 79),
+        power_w: demoUtil(`p${j.jobId}:${index}`, 210, 690),
+        power_limit_w: 700,
+        procs: [{ pid: String(3_600_000 + index), user: j.user, mem_mib: 4096 }],
+        job_id: dashboardNumericId(j.jobId),
+        job_name: j.name,
+        user: j.user,
+      });
+    }
+  }
+  for (; index < total; index++) {
+    gpus.push({
+      index,
+      model: `NVIDIA ${model.toUpperCase()}`,
+      util: 0,
+      mem_used_mib: 0,
+      mem_total_mib: memTotal,
+      temp_c: 31,
+      power_w: 74,
+      power_limit_w: 700,
+      procs: [],
+      job_id: null,
+      job_name: null,
+      user: null,
+    });
+  }
+
+  return {
+    name: node.name,
+    state: node.state.toLowerCase(),
+    partitions: node.partitions,
+    gpu_model: demoGpuModel(node.gres),
+    gpu_count: total,
+    cpus_alloc: node.cpuAlloc,
+    cpus_total: node.cpuTot,
+    cpu_load: node.cpuLoad,
+    mem_total_mib: node.realMemoryMB,
+    mem_alloc_mib: node.allocMemoryMB,
+    mem_free_mib: node.freeMemoryMB,
+    gpus,
+    reachable: true,
+  };
+}
+
+// The dashboard attributes each GPU to a plain integer JobID — which for a
+// running array task is the task's own underlying id, not the `%i` notation.
+// Mirroring that here is what keeps the translation in buildJobIdMap under test:
+// if it ever stopped working, phoenix's array tasks would show no telemetry.
+function dashboardNumericId(jobId: string): number {
+  const [arrayJobId, arrayTaskId] = jobIdToArrayCols(jobId);
+  if (/^\d+$/.test(arrayTaskId)) return Number(arrayJobId) + 900 + Number(arrayTaskId);
+  return Number(arrayJobId);
+}
+
+function buildDashboardResponse(host: string): string {
+  // Other clusters have no such service; curl writes nothing and exits non-zero,
+  // which the `|| true` in PROBE_CMD swallows.
+  if (host !== DASHBOARD_HOST) return `\n---GPUJOBS---\n\n`;
+
+  const running = jobsForHost(host).filter((j) => j.state === "RUNNING");
+  const nodes = nodesForHost(host)
+    .filter((n) => demoGpuTotal(n.gres) > 0)
+    .map((n) => buildDashboardNode(n, running));
+
+  const jobs = running
+    .filter((j) => demoJobGpus(j.tres) > 0)
+    .map((j) => {
+      const [arrayJobId, arrayTaskId] = jobIdToArrayCols(j.jobId);
+      const isTask = /^\d+$/.test(arrayTaskId);
+      return {
+        job_id: dashboardNumericId(j.jobId),
+        name: j.name,
+        user: j.user,
+        partition: j.partition,
+        state: j.state,
+        cpus: Number(j.cpus) || 0,
+        gpus: demoJobGpus(j.tres),
+        nodes: j.reasonOrNodeList,
+        // 0, not null, for non-array jobs — matching the real payload, which is
+        // why buildJobIdMap tests it for falsiness.
+        array_job_id: isTask ? Number(arrayJobId) : 0,
+        array_task_id: isTask ? Number(arrayTaskId) : null,
+        array_task_string: isTask ? "" : arrayTaskId === "N/A" ? "" : arrayTaskId,
+      };
+    });
+
+  const nodesJson = JSON.stringify({ nodes, summary: { nodes: nodes.length }, error: null, ts: FIXTURE_NOW_MS });
+  const jobsJson = JSON.stringify({ jobs, summary: { jobs: jobs.length }, error: null, ts: FIXTURE_NOW_MS });
+  return `${nodesJson}\n---GPUJOBS---\n${jobsJson}\n`;
+}
+
 function buildMyResponse(jobs: MockJob[], user: string): string {
   const mine = jobs.filter((j) => j.user === user);
   const primary = mine.map(jobToMineRow).join("\n");
@@ -1307,36 +1454,134 @@ export function mockMetricSample(host: string, jobId: string): MetricSample | nu
   return { t: Date.now(), gpus, cpu: count > 0 ? 62 : 87, ram: 54 };
 }
 
-// ---------- log tails ----------
+// ---------- queue snapshot ----------
 
-function mockLogTail(host: string, filePath: string): string {
-  const m = /-(\d+)\.(out|err)$/.exec(filePath);
-  if (!m) return "";
-  const j = jobsForHost(host).find((x) => x.jobId === m[1] && x.user === DEMO_USER);
-  if (!j) return "";
-  if (m[2] === "err") {
+// Mirrors queue.ts queueSnapshotCmd: sshare rows, then ---QPEND--- pending
+// (scheduler order), optional ---QRUN--- running, optional ---QPRIO--- sprio.
+// Fairshare is derived from the username so it's stable across runs; demo
+// priority = fairshare term + a small age term, which is exactly what the real
+// cluster's multifactor config produces when QOS/partition weights are flat.
+const DEMO_FS_WEIGHT = 100_000;
+
+function demoFairshare(user: string): number {
+  if (user === DEMO_USER) return 0.184;
+  return demoUtil(`fs:${user}`, 20, 900) / 1000;
+}
+
+function demoAccount(user: string): string {
+  return user === DEMO_USER ? "ml-group" : `proj-${user.split(/[._]/)[0]}`;
+}
+
+function buildQueueResponse(host: string, cmd: string): string {
+  const jobs = jobsForHost(host);
+  const now = demoNow();
+  const users = [...new Set([...jobs.map((j) => j.user), "a.okafor", "l.meyer"])];
+  // sshare -o Account,User,FairShare: an indented account (parent) row with an
+  // empty User first, as real sshare prints, then one row per association.
+  const share = [
+    "root||1.000000",
+    " demo-lab||0.500000",
+    ...users.map((u) => `  ${demoAccount(u)}|${u}|${demoFairshare(u).toFixed(6)}`),
+  ];
+
+  const pend = jobs
+    .filter((j) => j.state === "PENDING")
+    .map((j, i) => {
+      const reason = j.reasonOrNodeList.replace(/[()]/g, "");
+      const age = 40 + ((i * 37) % 200);
+      // Every third job runs under a second QoS with its own priority boost, so
+      // the fairshare chart's mixed-QoS path stays exercised.
+      const qos = i % 3 === 2 ? "high" : "normal";
+      const priority = Math.round(demoFairshare(j.user) * DEMO_FS_WEIGHT) + age + (qos === "high" ? 5000 : 0);
+      return { j, reason, age, priority, qos };
+    })
+    .sort((a, b) => b.priority - a.priority || a.j.jobId.localeCompare(b.j.jobId));
+  const running = jobs.filter((j) => j.state === "RUNNING");
+  const runEnd = (j: MockJob) => now + (durationSeconds(j.timeLimit) - durationSeconds(j.elapsed)) * 1000;
+
+  const pendRows = pend.map(({ j, reason, priority, qos }, i) => {
+    const competing = reason === "Priority" || reason === "Resources";
+    // Earmark the node of the soonest-ending running job in the same partition
+    // so the "freeing resources" derivation has something to find.
+    const donor = running.filter((r) => r.partition === j.partition).sort((a, b) => runEnd(a) - runEnd(b))[i % 2];
+    const start = competing && donor ? slurmIso(runEnd(donor) + 60_000 * i) : "N/A";
+    const sched = competing && donor ? donor.reasonOrNodeList : "(null)";
     return [
-      `[${j.jobId}] WARNING: torch.distributed run with OMP_NUM_THREADS=1 — set it explicitly for best performance.`,
-      "FutureWarning: `torch.cuda.amp.autocast(...)` is deprecated, use `torch.amp.autocast('cuda', ...)` instead.",
-      "UserWarning: Detected call of `lr_scheduler.step()` before `optimizer.step()`.",
-      "",
-    ].join("\n");
+      j.jobId,
+      j.user,
+      j.partition,
+      j.name,
+      priority,
+      reason,
+      start,
+      sched,
+      "(null)",
+      tresGpu(j.tres) || "N/A",
+      demoAccount(j.user),
+      qos,
+    ].join("|");
+  });
+
+  const out = [...share, "---QPEND---", ...pendRows];
+  if (cmd.includes("---QRUN---")) {
+    out.push(
+      "---QRUN---",
+      ...running.map((j) =>
+        [
+          j.jobId,
+          j.user,
+          j.name,
+          j.partition,
+          slurmIso(runEnd(j)),
+          j.reasonOrNodeList,
+          tresGpu(j.tres) || "N/A",
+          slurmIso(now - durationSeconds(j.elapsed) * 1000),
+        ].join("|"),
+      ),
+    );
   }
-  return [
-    `=== ${j.name} (job ${j.jobId}) on ${host} ===`,
-    `Loading dataset shards from /scratch/${j.user}/${j.name}/data ... done (1024 shards)`,
-    "Initializing model ... done",
-    "Starting training from checkpoint step 42000",
-    "step 42010 | loss 2.4137 | lr 3.0e-4 | 1.42 it/s",
-    "step 42020 | loss 2.4051 | lr 3.0e-4 | 1.45 it/s",
-    "step 42030 | loss 2.3988 | lr 3.0e-4 | 1.44 it/s",
-    "step 42040 | loss 2.3902 | lr 3.0e-4 | 1.45 it/s",
-    "[eval] step 42040 | val_loss 2.4310 | val_ppl 11.37",
-    "saved checkpoint to checkpoints/step_42040.pt",
-    "step 42050 | loss 2.3877 | lr 3.0e-4 | 1.43 it/s",
-    "step 42060 | loss 2.3815 | lr 3.0e-4 | 1.44 it/s",
-    "",
-  ].join("\n");
+  const m = /sprio -h -j '?([^'\s]+)'?/.exec(cmd);
+  if (m) {
+    out.push("---QPRIO---");
+    const hit = pend.find((p) => p.j.jobId.replace(/_.*$/, "") === m[1]);
+    if (hit && (hit.reason === "Priority" || hit.reason === "Resources")) {
+      out.push([m[1], hit.priority, hit.age, hit.priority - hit.age, 0, 0, 0, 0].join("|"));
+    }
+  }
+  return out.join("\n") + "\n";
+}
+
+// ---------- sstat (job-usage.ts) ----------
+
+// One `<id>.batch|cpu=…,mem=…K[,gres/gpuutil=…,gres/gpumem=…M]` row per
+// requested running job, plus an `.extern` row with the garbage cpu value real
+// clusters print (the parser must skip it). CPU time grows with wall time so
+// the delta-based CPU % stays stable across polls.
+function buildSstatResponse(host: string, cmd: string): string {
+  const m = /-j\s+'?([^'\s]+)'?/.exec(cmd);
+  const ids = new Set((m ? m[1] : "").split(","));
+  const now = demoNow();
+  const rows: string[] = [];
+  for (const j of jobsForHost(host)) {
+    if (j.state !== "RUNNING" || !ids.has(j.jobId)) continue;
+    const cpus = Number(j.cpus) || 1;
+    const cpuFrac = demoUtil(`cpu:${j.jobId}`, 20, 95) / 100;
+    // Seconds of CPU so far, as if this fraction had held since the job started
+    // (now-anchored so successive polls advance with wall time).
+    const runSec = durationSeconds(j.elapsed) + Math.floor((Date.now() - now) / 1000);
+    const cpuSec = Math.round(runSec * cpus * cpuFrac);
+    const hh = Math.floor(cpuSec / 3600);
+    const mm = String(Math.floor((cpuSec % 3600) / 60)).padStart(2, "0");
+    const ss = String(cpuSec % 60).padStart(2, "0");
+    const allocMB = Number(tresMem(j.tres).replace(/G$/, "")) * 1024 || 16_384;
+    const memK = Math.round(allocMB * 1024 * (demoUtil(`ram:${j.jobId}`, 15, 92) / 100));
+    const gpus = demoJobGpus(j.tres);
+    const gpuPart = gpus
+      ? `,gres/gpumem=${demoUtil(`vram:${j.jobId}`, 8, 70) * 1024}M,gres/gpuutil=${demoUtil(`gpu:${j.jobId}`, 5, 99)}`
+      : "";
+    rows.push(`${j.jobId}.extern|energy=0`, `${j.jobId}.batch|cpu=${hh}:${mm}:${ss},energy=0${gpuPart},mem=${memK}K`);
+  }
+  return rows.join("\n") + "\n";
 }
 
 // ---------- dispatcher ----------
@@ -1356,6 +1601,10 @@ async function dispatch(host: string, cmd: string): Promise<string> {
   await sleep(220);
 
   if (cmd === "whoami") return `${DEMO_USER}\n`;
+
+  // GPU dashboard probe (gpu-dashboard.ts PROBE_CMD): two curls to the login
+  // node's loopback, split on ---GPUJOBS---.
+  if (cmd.startsWith("curl -sk ")) return buildDashboardResponse(host);
 
   // "My" jobs: squeue -h -u <user> -o ...; echo '---ALLOC---'; squeue -h -u <user> -O ...
   if (cmd.startsWith("squeue -h -u ")) {
@@ -1394,12 +1643,11 @@ async function dispatch(host: string, cmd: string): Promise<string> {
     return jobDetail(host, jobId) + "\n";
   }
 
-  // Log tails for the Output / Error panes: readLogTail's
-  // `tail -c <n> -- <path> | tr ... | tail -n <n>` pipeline.
-  if (cmd.startsWith("tail -c ")) {
-    const m = /--\s+'?([^\s'|]+)'?/.exec(cmd);
-    return mockLogTail(host, m ? m[1] : "");
-  }
+  // Queue snapshot (queue.ts): starts with sshare, then pending/running squeue + sprio.
+  if (cmd.startsWith("sshare ")) return buildQueueResponse(host, cmd);
+
+  // Per-job usage for your own running jobs (job-usage.ts).
+  if (cmd.startsWith("sstat ")) return buildSstatResponse(host, cmd);
 
   if (cmd.startsWith("scancel ")) return "";
 

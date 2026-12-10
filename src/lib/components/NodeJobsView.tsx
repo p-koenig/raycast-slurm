@@ -1,19 +1,15 @@
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { Action, ActionPanel, Color, Icon, List, useNavigation } from "@raycast/api";
 import { useCachedPromise } from "@raycast/utils";
-import { listNodeJobs, type NodeJob, type SlurmNode } from "../slurm";
+import { listNodeJobs, listNodes, type NodeJob, type SlurmNode } from "../slurm";
+import { usePoll } from "../live";
+import { fetchGpuDashboard } from "../gpu-dashboard";
+import { fetchJobUsage, type JobUsage } from "../job-usage";
 import { classifySshError } from "../errors";
 import { ClusterAuthRow } from "./ClusterAuthRow";
 import { JobDetailView } from "./JobDetailView";
-import {
-  fitSubtitleToRow,
-  gpuCountFromTres,
-  gpuLabelFromTres,
-  memFromTres,
-  nodeStateColor,
-  nodeUtilTags,
-  stateColor,
-} from "../format";
+import { fitSubtitleToRow, gpuCountFromTres, nodeStateColor, stateColor } from "../format";
+import { jobRowAccessories, nodeAccessories } from "../row-ui";
 
 // Who is on one node — pushed from the Node Utilization list. The node row you
 // pressed Enter on is repeated at the top (same chips, same tint) so the numbers
@@ -37,17 +33,50 @@ export function NodeJobsView({ node, host, meUser }: { node: SlurmNode; host: st
     onError: () => {},
   });
 
-  useEffect(() => {
-    const t = setInterval(() => revalidateJobs(), 10_000);
-    return () => clearInterval(t);
-  }, [revalidateJobs]);
+  // Live per-GPU telemetry for this cluster, when it serves a dashboard. This is
+  // what turns "who holds this node" into "who is actually using it", and unlike
+  // the srun streamer it covers every user's jobs. Resolves to null elsewhere,
+  // in which case every row below renders exactly as it always has.
+  const { data: dash, revalidate: revalidateDash } = useCachedPromise((h: string) => fetchGpuDashboard(h), [host], {
+    keepPreviousData: true,
+    onError: () => {},
+  });
+
+  // The node's own figures (top row) refresh too, not just its jobs; until the
+  // first fetch lands, the row the user pressed Enter on stands in.
+  const { data: nodes, revalidate: revalidateNode } = useCachedPromise((h: string) => listNodes(h), [host], {
+    keepPreviousData: true,
+    onError: () => {},
+  });
+  const liveNode = nodes?.find((n) => n.name === node.name) ?? node;
+
+  usePoll(() => {
+    revalidateJobs();
+    revalidateDash();
+  }, 10_000);
+  usePoll(revalidateNode, 30_000);
 
   const jobs = useMemo(() => sortByFootprint(data ?? []), [data]);
+
+  // Live GPU util / VRAM per job (job-usage.ts).
+  const usageKey = useMemo(() => JSON.stringify(jobs.map((j) => [j.jobId, j.user, j.tres])), [jobs]);
+  const { data: usage, revalidate: revalidateUsage } = useCachedPromise(
+    (h: string, key: string, me: string) =>
+      fetchJobUsage(
+        h,
+        (JSON.parse(key) as string[][]).map(([jobId, user, tres]) => ({ jobId, user, tres, state: "RUNNING" })),
+        me,
+      ),
+    [host, usageKey, meUser ?? ""],
+    { execute: jobs.length > 0, keepPreviousData: true, onError: () => {} },
+  );
+  usePoll(revalidateUsage, 20_000, jobs.length > 0);
   const userCount = useMemo(() => new Set(jobs.map((j) => j.user)).size, [jobs]);
+  const nodeDash = dash?.byNode[node.name] ?? null;
 
   return (
     <List
-      isLoading={isLoading}
+      isLoading={isLoading && !data}
       navigationTitle={`${node.name} — ${host}`}
       searchBarPlaceholder="Filter jobs on this node…"
     >
@@ -56,16 +85,16 @@ export function NodeJobsView({ node, host, meUser }: { node: SlurmNode; host: st
       <List.Section title="Node">
         <List.Item
           title={node.name}
-          subtitle={node.partitions.join(",")}
-          icon={{ source: Icon.Circle, tintColor: nodeStateColor(node.state) }}
-          keywords={[host, node.state, ...node.partitions, node.features]}
-          accessories={nodeUtilTags(node).map((tag) => ({ tag }))}
+          subtitle={liveNode.partitions.join(",")}
+          icon={{ source: Icon.Circle, tintColor: nodeStateColor(liveNode.state) }}
+          keywords={[host, liveNode.state, ...liveNode.partitions, liveNode.features]}
+          accessories={nodeAccessories(liveNode, nodeDash)}
           actions={
             <ActionPanel>
               <Action title="Refresh" icon={Icon.ArrowClockwise} onAction={() => revalidateJobs()} />
               <ActionPanel.Section>
                 <Action.CopyToClipboard title="Copy Node Name" content={node.name} />
-                {node.reason ? <Action.CopyToClipboard title="Copy Reason" content={node.reason} /> : null}
+                {liveNode.reason ? <Action.CopyToClipboard title="Copy Reason" content={liveNode.reason} /> : null}
               </ActionPanel.Section>
             </ActionPanel>
           }
@@ -77,14 +106,10 @@ export function NodeJobsView({ node, host, meUser }: { node: SlurmNode; host: st
         subtitle={jobs.length ? `${plural(jobs.length, "job")} · ${plural(userCount, "user")}` : undefined}
       >
         {jobs.length === 0 && !isLoading && !error ? (
-          <List.Item
-            title="No running jobs"
-            subtitle="Nothing is allocated on this node right now."
-            icon={{ source: Icon.Moon, tintColor: Color.SecondaryText }}
-          />
+          <List.Item title="No running jobs" icon={{ source: Icon.Moon, tintColor: Color.SecondaryText }} />
         ) : null}
         {jobs.map((job) => (
-          <NodeJobRow key={job.jobId} job={job} host={host} meUser={meUser} />
+          <NodeJobRow key={job.jobId} job={job} host={host} meUser={meUser} usage={usage?.[job.jobId] ?? null} />
         ))}
       </List.Section>
     </List>
@@ -103,36 +128,40 @@ function sortByFootprint(jobs: NodeJob[]): NodeJob[] {
   });
 }
 
-function NodeJobRow({ job, host, meUser }: { job: NodeJob; host: string; meUser?: string }) {
+function NodeJobRow({
+  job,
+  host,
+  meUser,
+  usage,
+}: {
+  job: NodeJob;
+  host: string;
+  meUser?: string;
+  usage: JobUsage | null;
+}) {
   const { push } = useNavigation();
   const owned = !!meUser && job.user === meUser;
   const spansNodes = (Number(job.nodeCount) || 1) > 1;
 
-  const rowTexts = [job.jobId, job.user, `${job.elapsed} / ${job.timeLimit}`, `${job.cpus} CPU`];
-  const accessories: List.Item.Accessory[] = [
+  // The figures are the job's whole allocation, so flag the rows that aren't all
+  // on this node rather than letting them read as this node's share.
+  const extraTags: { value: string; tooltip: string }[] = [];
+  if (spansNodes) extraTags.push({ value: `${job.nodeCount} nodes`, tooltip: "Allocation spans several nodes" });
+
+  const { accessories, texts } = jobRowAccessories({
+    state: "RUNNING",
+    elapsed: job.elapsed,
+    timeLimit: job.timeLimit,
+    cpus: job.cpus,
+    tres: job.tres,
+    user: job.user,
     // Your own jobs carry the yellow the node list uses to mark "you have jobs
     // here", so that signal survives the drill-down; everyone else stays blue.
-    { tag: { value: job.user, color: owned ? Color.Yellow : Color.Blue } },
-    { text: `${job.elapsed} / ${job.timeLimit}` },
-    { text: `${job.cpus} CPU` },
-  ];
-  const mem = memFromTres(job.tres);
-  if (mem) {
-    accessories.push({ text: mem });
-    rowTexts.push(mem);
-  }
-  const gpu = gpuLabelFromTres(job.tres);
-  if (gpu) {
-    accessories.push({ text: gpu });
-    rowTexts.push(gpu);
-  }
-  // The figures above are the job's whole allocation, so flag the rows that
-  // aren't all on this node rather than letting them read as this node's share.
-  if (spansNodes) {
-    const label = `${job.nodeCount} nodes`;
-    accessories.push({ tag: { value: label, color: Color.SecondaryText } });
-    rowTexts.push(label);
-  }
+    userColor: owned ? Color.Yellow : Color.Blue,
+    usage,
+    extraTags,
+  });
+  const rowTexts = [job.jobId, ...texts];
 
   return (
     <List.Item

@@ -46,3 +46,45 @@ function splitTopLevel(s: string, sep: string): string[] {
   out.push(s.slice(start));
   return out;
 }
+
+// The inverse: ["gpu01", "gpu02", "gpu03", "gpu05", "cpu7"] → "gpu[01-03,05],cpu7".
+// Groups by the non-numeric prefix, in first-appearance order. A run only
+// continues while the next name is exactly the previous number + 1 at the same
+// zero-padding (or a natural carry, 09 → 10), so expandHostlist round-trips it.
+export function compressHostlist(names: string[]): string {
+  const groups = new Map<string, string[]>();
+  const tokens: string[] = []; // prefixes (as "\0prefix") and literal names, in order
+  for (const name of new Set(names)) {
+    const m = /^(.*?)(\d+)$/.exec(name);
+    if (!m) {
+      tokens.push(name);
+      continue;
+    }
+    const [, prefix, digits] = m;
+    let g = groups.get(prefix);
+    if (!g) {
+      groups.set(prefix, (g = []));
+      tokens.push(`\0${prefix}`);
+    }
+    g.push(digits);
+  }
+  return tokens
+    .map((tok) => {
+      if (!tok.startsWith("\0")) return tok;
+      const prefix = tok.slice(1);
+      const nums = groups.get(prefix)!.sort((a, b) => Number(a) - Number(b) || a.length - b.length);
+      const ranges: string[] = [];
+      let start = nums[0];
+      let prev = nums[0];
+      for (const d of nums.slice(1).concat([""])) {
+        if (d && d === String(Number(prev) + 1).padStart(prev.length, "0")) {
+          prev = d;
+          continue;
+        }
+        ranges.push(start === prev ? start : `${start}-${prev}`);
+        start = prev = d;
+      }
+      return nums.length === 1 ? `${prefix}${nums[0]}` : `${prefix}[${ranges.join(",")}]`;
+    })
+    .join(",");
+}

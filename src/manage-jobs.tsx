@@ -3,8 +3,6 @@ import {
   Action,
   ActionPanel,
   Alert,
-  Color,
-  Detail,
   Icon,
   Keyboard,
   LaunchType,
@@ -16,9 +14,9 @@ import {
   updateCommandMetadata,
   useNavigation,
 } from "@raycast/api";
+import { usePoll } from "./lib/live";
 import { useCachedPromise } from "@raycast/utils";
-import { cancelJob, listJobs, showJob, tailFile, type Job, type JobDetail } from "./lib/slurm";
-import { consumeStreamChunk } from "./lib/logstream";
+import { cancelJob, listJobs, type Job } from "./lib/slurm";
 import { matchesQuery } from "./lib/search";
 import { useActiveHosts, useSlurmUsers } from "./lib/session";
 import { fetchPerCluster, type ClusterResult } from "./lib/multi";
@@ -31,7 +29,12 @@ import {
   applyClusterFilter,
   partitionsByCluster,
 } from "./lib/components/ClusterFilter";
-import { fitSubtitleToRow, gpuLabelFromTres, memFromTres, stateColor } from "./lib/format";
+import { fitSubtitleToRow, stateColor } from "./lib/format";
+import { jobRowAccessories } from "./lib/row-ui";
+import { useJobsUsage } from "./lib/use-job-usage";
+import type { JobUsage } from "./lib/job-usage";
+import { type QueueSnapshot, dependencyTargets, queueStanding, userStanding } from "./lib/queue";
+import { estStartOf, useQueueSnapshots } from "./lib/use-queues";
 
 // Render jobs in bounded pages so a large queue (e.g. a big array-job fan-out)
 // can't instantiate enough List.Items at once to exhaust the Raycast worker heap.
@@ -61,11 +64,16 @@ export default function ManageJobs() {
     { execute: ready, keepPreviousData: true },
   );
 
-  useEffect(() => {
-    if (!ready) return;
-    const t = setInterval(() => revalidate(), 10_000);
-    return () => clearInterval(t);
-  }, [ready, usersKey, revalidate]);
+  // Live GPU util / VRAM for running jobs (job-usage.ts).
+  const usage = useJobsUsage(results as ClusterResult<Job[]>[] | undefined, users);
+
+  // Queue standing (priorities, fairshare, position) for the pending rows and
+  // the per-cluster header. Fetched only for clusters where you have something
+  // pending, on a slower tick — priorities move on the scheduler's cadence, and
+  // a failure here must never hide the job list, so errors are swallowed.
+  const queues = useQueueSnapshots(results as ClusterResult<Job[]>[] | undefined);
+
+  usePoll(revalidate, 10_000, ready);
 
   // Aggregate command subtitle — derived in render so we can key the side
   // effect on the *string*, not on the upstream object refs which churn
@@ -99,7 +107,8 @@ export default function ManageJobs() {
     return <NoHostView />;
   }
 
-  const isLoading = hostsLoading || usersLoading || jobsLoading;
+  // Spinner only for the first load; background ticks update silently.
+  const isLoading = hostsLoading || usersLoading || (jobsLoading && !results);
   const allFailures = (results ?? []).filter((r) => !r.ok);
   const okClusters = filtered.filter((r): r is Extract<ClusterResult<Job[]>, { ok: true }> => r.ok);
 
@@ -130,7 +139,7 @@ export default function ManageJobs() {
       filtering={false}
       onSearchTextChange={setSearchText}
       searchBarPlaceholder="Search jobs across clusters…"
-      navigationTitle={hosts.length ? `My Jobs — ${hosts.join(", ")}` : "My Jobs"}
+      navigationTitle="My Jobs"
       pagination={{
         pageSize: PAGE_SIZE,
         hasMore: visibleCount < totalJobs,
@@ -155,10 +164,24 @@ export default function ManageJobs() {
       {okClusters.map((r) => {
         const jobs = shownByHost.get(r.host);
         if (!jobs || jobs.length === 0) return null;
+        const queue = queues[r.host];
         return (
-          <List.Section key={r.host} title={r.host} subtitle={`${matchesPerHost.get(r.host) ?? 0} jobs`}>
+          <List.Section
+            key={r.host}
+            title={r.host}
+            subtitle={[`${matchesPerHost.get(r.host) ?? 0} jobs`, fairshareSummary(queue, users[r.host] ?? "")]
+              .filter(Boolean)
+              .join(" · ")}
+          >
             {jobs.map((job) => (
-              <JobItem key={`${r.host}:${job.jobId}`} job={job} host={r.host} onCancelled={revalidate} />
+              <JobItem
+                key={`${r.host}:${job.jobId}`}
+                job={job}
+                host={r.host}
+                queue={queue}
+                usage={usage[r.host]?.[job.jobId] ?? null}
+                onCancelled={revalidate}
+              />
             ))}
           </List.Section>
         );
@@ -172,25 +195,63 @@ function jobHaystack(host: string, job: Job): string {
   return [host, job.jobId, job.partition, job.state, job.name, job.user ?? "", job.reasonOrNodeList].join(" ");
 }
 
-function JobItem({ job, host, onCancelled }: { job: Job; host: string; onCancelled: () => void }) {
+// "fairshare 0.020 · 4/4" — your fairshare and its rank among the users who
+// currently have competing pending jobs on this cluster.
+function fairshareSummary(queue: QueueSnapshot | undefined, user: string): string {
+  if (!queue || !user) return "";
+  const s = userStanding(queue, user);
+  if (s.fairshare == null) return "";
+  const rank = s.rank != null && s.rivals > 1 ? ` · ${s.rank}/${s.rivals}` : "";
+  return `fairshare ${s.fairshare.toFixed(3)}${rank}`;
+}
+
+// The queue chip on a pending row, replacing the reason chip: "#4/10" when it
+// competes on priority, "after 61933" when it waits on a dependency. Priority
+// goes to the tooltip; the estimated start is the row's time chip.
+function queueTag(queue: QueueSnapshot | undefined, job: Job): { value: string; tooltip: string } | null {
+  if (!queue || !job.state.toUpperCase().startsWith("PENDING")) return null;
+  const st = queueStanding(queue, job.jobId);
+  if (!st) return null;
+  const deps = dependencyTargets(queue, st.job.dependency);
+  if (deps.length) {
+    return {
+      value: `after ${deps.map((d) => d.jobId).join(", ")}`,
+      tooltip: `Waiting for ${deps.map((d) => `${d.jobId} (${d.status})`).join(", ")}`,
+    };
+  }
+  if (st.position == null) return null;
+  const prio = st.job.priority != null ? st.job.priority.toLocaleString("en-US") : "?";
+  return {
+    value: `#${st.position}/${st.of}`,
+    tooltip: `Position ${st.position} of ${st.of} in ${st.job.partition} · priority ${prio}`,
+  };
+}
+
+function JobItem({
+  job,
+  host,
+  queue,
+  usage,
+  onCancelled,
+}: {
+  job: Job;
+  host: string;
+  queue: QueueSnapshot | undefined;
+  usage: JobUsage | null;
+  onCancelled: () => void;
+}) {
   const { push } = useNavigation();
 
-  const rowTexts = [job.jobId, job.partition, `${job.elapsed} / ${job.timeLimit}`, `${job.cpus} CPU`];
-  const accessories: List.Item.Accessory[] = [
-    { tag: { value: job.partition, color: Color.SecondaryText } },
-    { text: `${job.elapsed} / ${job.timeLimit}` },
-  ];
-  accessories.push({ text: `${job.cpus} CPU` });
-  const mem = memFromTres(job.tres);
-  if (mem) {
-    accessories.push({ text: mem });
-    rowTexts.push(mem);
-  }
-  const gpu = gpuLabelFromTres(job.tres);
-  if (gpu) {
-    accessories.push({ text: gpu });
-    rowTexts.push(gpu);
-  }
+  const qt = queueTag(queue, job);
+  const { accessories, texts } = jobRowAccessories({
+    ...job,
+    user: undefined,
+    reason: job.reasonOrNodeList,
+    queueTag: qt,
+    estStart: estStartOf(queue, job.jobId),
+    usage,
+  });
+  const rowTexts = [job.jobId, ...texts];
 
   return (
     <List.Item
@@ -208,37 +269,6 @@ function JobItem({ job, host, onCancelled }: { job: Job; host: string; onCancell
             title="View Details"
             icon={Icon.Eye}
             onAction={() => push(<JobDetailView host={host} jobId={job.jobId} owned />)}
-          />
-          <Action
-            title="Tail StdOut"
-            icon={Icon.Terminal}
-            shortcut={{ modifiers: ["cmd"], key: "t" }}
-            onAction={async () => {
-              const detail = await safeShowJob(host, job.jobId);
-              const out = detail?.fields.StdOut;
-              if (!out) {
-                await showToast({
-                  style: Toast.Style.Failure,
-                  title: "No StdOut path",
-                  message: "scontrol did not return StdOut for this job.",
-                });
-                return;
-              }
-              push(<TailView host={host} path={out} title={`StdOut — ${job.jobId}`} />);
-            }}
-          />
-          <Action
-            title="Tail StdErr"
-            icon={Icon.ExclamationMark}
-            onAction={async () => {
-              const detail = await safeShowJob(host, job.jobId);
-              const errPath = detail?.fields.StdErr;
-              if (!errPath) {
-                await showToast({ style: Toast.Style.Failure, title: "No StdErr path" });
-                return;
-              }
-              push(<TailView host={host} path={errPath} title={`StdErr — ${job.jobId}`} />);
-            }}
           />
           <ActionPanel.Section>
             <Action.CopyToClipboard
@@ -269,57 +299,6 @@ function JobItem({ job, host, onCancelled }: { job: Job; host: string; onCancell
               }}
             />
           </ActionPanel.Section>
-        </ActionPanel>
-      }
-    />
-  );
-}
-
-async function safeShowJob(host: string, jobId: string): Promise<JobDetail | null> {
-  try {
-    return await showJob(host, jobId);
-  } catch (err) {
-    await showSshErrorToast(err, host, `Job ${jobId}`);
-    return null;
-  }
-}
-
-function TailView({ host, path, title }: { host: string; path: string; title: string }) {
-  const [lines, setLines] = useState<string[]>([]);
-  const [stopped, setStopped] = useState(false);
-
-  useEffect(() => {
-    const proc = tailFile(host, path);
-    let buffer = "";
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      const { lines: parts, buffer: rest } = consumeStreamChunk(buffer, chunk.toString());
-      buffer = rest;
-      if (parts.length) setLines((prev) => [...prev, ...parts].slice(-500));
-    });
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString().trim();
-      if (text) setLines((prev) => [...prev, `[stderr] ${text}`].slice(-500));
-    });
-    proc.on("exit", () => setStopped(true));
-    return () => {
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
-    };
-  }, [host, path]);
-
-  const md = `# ${title}\n\n\`${path}\` on \`${host}\`\n\n\`\`\`\n${lines.join("\n") || "(waiting for output…)"}\n\`\`\``;
-  return (
-    <Detail
-      isLoading={!stopped && lines.length === 0}
-      markdown={md}
-      navigationTitle={title}
-      actions={
-        <ActionPanel>
-          <Action.CopyToClipboard title="Copy Path" content={path} />
-          <Action.CopyToClipboard title="Copy Buffered Output" content={lines.join("\n")} />
         </ActionPanel>
       }
     />

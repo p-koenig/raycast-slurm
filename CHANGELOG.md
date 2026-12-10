@@ -1,6 +1,19 @@
 # Slurm Changelog
 
-## [Live Job View & Utilization] - {PR_MERGE_DATE}
+## [Queue Insight, Live GPU Usage & Redesign] - {PR_MERGE_DATE}
+
+- **Where am I in the queue?** Pending jobs show their place in line and Slurm's estimated start. The job detail draws the line as tiles (your other jobs marked, estimated start under each), compares fairshare per account and QoS, and lists unfinished dependencies
+- **Live GPU usage in every job list**: GPU utilization and GPU memory for running jobs, as compact icons, from `sstat` or a cluster-side GPU dashboard when one is available
+- **Time left / time to start** instead of elapsed time in the job lists and the menu bar
+- **One-screen job detail**: no tabs and no scrolling; running jobs show a per-GPU utilization chart (plus CPU / RAM)
+- **Cluster and node charts**: HPC Util gains a per-cluster Overview with a chart of every node; HPC Info shows per-node allocation for each node type
+- Node rows colour GPUs by availability (all / some / none allocated)
+- Every screen now refreshes silently in the background
+- Leaner rows, menu bar and cluster list: less text, no repeated facts, consistent date and duration formats
+- Works on cloud-provisioned clusters that hide nodes from `scontrol show node` or reject `squeue -w`
+- Removed the built-in log reader
+
+## [Live Job View & Utilization] - 2026-06-16
 
 - New **Live Job View**: press `↵` on any job to open a detail view with live per-job **GPU, CPU, and memory utilization** (sampled once per second via a persistent `srun --overlap` step) alongside run and trailing-window averages
 - Job detail is organized into navigable sections — Info (GPUs / VRAM / CPUs allocation), Schedule, Utilization, Output (stdout), and Error (stderr)

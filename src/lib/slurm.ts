@@ -505,26 +505,6 @@ function tokenizeKv(line: string): Record<string, string> {
   return out;
 }
 
-// ---------- log tail ----------
-
-export function tailFile(host: string, filePath: string): ChildProcess {
-  return spawnSsh(host, `tail -n 200 -F ${shellQuote(filePath)}`);
-}
-
-// One-shot read of the *bottom* of a log file for the embedded Output/Error
-// detail panes. We never read the whole file — ML run logs are routinely
-// gigabytes — so this is bounded twice: `tail -c` caps the bytes pulled over the
-// wire (a CR-redraw progress bar can make a single "line" enormous, see the
-// tailview-cr-buffer-leak note), then CR redraws are flattened to newlines and
-// `tail -n` keeps the last `lines`. The newest content ends up at the bottom.
-const LOG_TAIL_BYTES = 128 * 1024;
-
-export async function readLogTail(host: string, filePath: string, lines: number): Promise<string> {
-  const n = Math.max(1, Math.floor(lines));
-  const cmd = `tail -c ${LOG_TAIL_BYTES} -- ${shellQuote(filePath)} | tr '\\r' '\\n' | tail -n ${n}`;
-  return runSsh(host, cmd);
-}
-
 // ---------- live job metrics ----------
 
 // Portable collector that joins a RUNNING job's allocation via `srun --overlap`

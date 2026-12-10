@@ -4,7 +4,6 @@ import {
   ActionPanel,
   Alert,
   Color,
-  Detail,
   Icon,
   Keyboard,
   LaunchType,
@@ -15,9 +14,9 @@ import {
   showToast,
   useNavigation,
 } from "@raycast/api";
+import { usePoll } from "./lib/live";
 import { useCachedPromise } from "@raycast/utils";
-import { cancelJob, listAllJobs, showJob, tailFile, type Job, type JobDetail } from "./lib/slurm";
-import { consumeStreamChunk } from "./lib/logstream";
+import { cancelJob, listAllJobs, type Job } from "./lib/slurm";
 import { matchesQuery } from "./lib/search";
 import { useActiveHosts, useSlurmUsers } from "./lib/session";
 import { fetchPerCluster, type ClusterResult } from "./lib/multi";
@@ -30,7 +29,11 @@ import {
   applyClusterFilter,
   partitionsByCluster,
 } from "./lib/components/ClusterFilter";
-import { fitSubtitleToRow, gpuLabelFromTres, memFromTres, stateColor } from "./lib/format";
+import { fitSubtitleToRow, stateColor } from "./lib/format";
+import { jobRowAccessories } from "./lib/row-ui";
+import { useJobsUsage } from "./lib/use-job-usage";
+import { estStartOf, useQueueSnapshots } from "./lib/use-queues";
+import type { JobUsage } from "./lib/job-usage";
 
 // A cluster-wide queue can hold many thousands of jobs. Instantiating a
 // heavyweight <List.Item> (detail metadata + action panel) for every one at
@@ -62,11 +65,12 @@ export default function AllJobs() {
     { execute: hosts.length > 0, keepPreviousData: true },
   );
 
-  useEffect(() => {
-    if (!hosts.length) return;
-    const t = setInterval(() => revalidate(), 10_000);
-    return () => clearInterval(t);
-  }, [hostsKey, revalidate]);
+  usePoll(revalidate, 10_000, hosts.length > 0);
+
+  // Live GPU util / VRAM for running jobs (job-usage.ts).
+  const usage = useJobsUsage(results as ClusterResult<Job[]>[] | undefined, users);
+  // Estimated start for pending jobs (queue.ts).
+  const queues = useQueueSnapshots(results as ClusterResult<Job[]>[] | undefined);
 
   // Reset to the first page whenever the dataset, filter, or search changes.
   useEffect(() => {
@@ -85,7 +89,8 @@ export default function AllJobs() {
 
   if (!hostsLoading && hosts.length === 0) return <NoHostView />;
 
-  const isLoading = hostsLoading || jobsLoading;
+  // Spinner only for the first load; background ticks update silently.
+  const isLoading = hostsLoading || (jobsLoading && !results);
   const allFailures = (results ?? []).filter((r) => !r.ok);
   const okClusters = filtered.filter((r): r is Extract<ClusterResult<Job[]>, { ok: true }> => r.ok);
 
@@ -145,6 +150,8 @@ export default function AllJobs() {
                 job={job}
                 host={r.host}
                 meUser={users[r.host]}
+                usage={usage[r.host]?.[job.jobId] ?? null}
+                estStart={estStartOf(queues[r.host], job.jobId)}
                 onCancelled={revalidate}
               />
             ))}
@@ -164,36 +171,29 @@ function AllJobItem({
   job,
   host,
   meUser,
+  usage,
+  estStart,
   onCancelled,
 }: {
   job: Job;
   host: string;
   meUser?: string;
+  usage: JobUsage | null;
+  estStart: string | null;
   onCancelled: () => void;
 }) {
   const { push } = useNavigation();
   const owned = !!job.user && !!meUser && job.user === meUser;
 
-  const rowTexts = [job.jobId, job.partition, `${job.elapsed} / ${job.timeLimit}`, `${job.cpus} CPU`];
-  const accessories: List.Item.Accessory[] = [
-    { tag: { value: job.partition, color: Color.SecondaryText } },
-    { text: `${job.elapsed} / ${job.timeLimit}` },
-  ];
-  if (job.user) {
-    accessories.unshift({ tag: { value: job.user, color: Color.Blue } });
-    rowTexts.push(job.user);
-  }
-  accessories.push({ text: `${job.cpus} CPU` });
-  const mem = memFromTres(job.tres);
-  if (mem) {
-    accessories.push({ text: mem });
-    rowTexts.push(mem);
-  }
-  const gpu = gpuLabelFromTres(job.tres);
-  if (gpu) {
-    accessories.push({ text: gpu });
-    rowTexts.push(gpu);
-  }
+  // Your own jobs carry yellow, matching the node drill-down's "you" colour.
+  const { accessories, texts } = jobRowAccessories({
+    ...job,
+    reason: job.reasonOrNodeList,
+    userColor: owned ? Color.Yellow : Color.Blue,
+    usage,
+    estStart,
+  });
+  const rowTexts = [job.jobId, ...texts];
 
   return (
     <List.Item
@@ -211,33 +211,6 @@ function AllJobItem({
             title="View Details"
             icon={Icon.Eye}
             onAction={() => push(<JobDetailView host={host} jobId={job.jobId} owned={owned} />)}
-          />
-          <Action
-            title="Tail StdOut"
-            icon={Icon.Terminal}
-            shortcut={{ modifiers: ["cmd"], key: "t" }}
-            onAction={async () => {
-              const detail = await safeShowJob(host, job.jobId);
-              const out = detail?.fields.StdOut;
-              if (!out) {
-                await showToast({ style: Toast.Style.Failure, title: "No StdOut path" });
-                return;
-              }
-              push(<TailView host={host} path={out} title={`StdOut — ${job.jobId}`} />);
-            }}
-          />
-          <Action
-            title="Tail StdErr"
-            icon={Icon.ExclamationMark}
-            onAction={async () => {
-              const detail = await safeShowJob(host, job.jobId);
-              const errPath = detail?.fields.StdErr;
-              if (!errPath) {
-                await showToast({ style: Toast.Style.Failure, title: "No StdErr path" });
-                return;
-              }
-              push(<TailView host={host} path={errPath} title={`StdErr — ${job.jobId}`} />);
-            }}
           />
           <ActionPanel.Section>
             <Action.CopyToClipboard
@@ -268,57 +241,6 @@ function AllJobItem({
               }}
             />
           </ActionPanel.Section>
-        </ActionPanel>
-      }
-    />
-  );
-}
-
-async function safeShowJob(host: string, jobId: string): Promise<JobDetail | null> {
-  try {
-    return await showJob(host, jobId);
-  } catch (err) {
-    await showSshErrorToast(err, host, `Job ${jobId}`);
-    return null;
-  }
-}
-
-function TailView({ host, path, title }: { host: string; path: string; title: string }) {
-  const [lines, setLines] = useState<string[]>([]);
-  const [stopped, setStopped] = useState(false);
-
-  useEffect(() => {
-    const proc = tailFile(host, path);
-    let buffer = "";
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      const { lines: parts, buffer: rest } = consumeStreamChunk(buffer, chunk.toString());
-      buffer = rest;
-      if (parts.length) setLines((prev) => [...prev, ...parts].slice(-500));
-    });
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString().trim();
-      if (text) setLines((prev) => [...prev, `[stderr] ${text}`].slice(-500));
-    });
-    proc.on("exit", () => setStopped(true));
-    return () => {
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
-    };
-  }, [host, path]);
-
-  const md = `# ${title}\n\n\`${path}\` on \`${host}\`\n\n\`\`\`\n${lines.join("\n") || "(waiting for output…)"}\n\`\`\``;
-  return (
-    <Detail
-      isLoading={!stopped && lines.length === 0}
-      markdown={md}
-      navigationTitle={title}
-      actions={
-        <ActionPanel>
-          <Action.CopyToClipboard title="Copy Path" content={path} />
-          <Action.CopyToClipboard title="Copy Buffered Output" content={lines.join("\n")} />
         </ActionPanel>
       }
     />
