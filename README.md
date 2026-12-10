@@ -50,6 +50,16 @@ Nothing is installed on the cluster. The extension runs stock Slurm commands (`s
 - **GPU usage** comes from `sstat` for your own jobs. Sites that run a GPU monitoring dashboard on the login node exposing `/api/nodes` and `/api/jobs` get utilization for everyone's jobs as well. Clusters without one simply show less.
 - **Queue insight** combines `squeue` (priority order, estimated start), `sshare` (fairshare per association) and `sprio`. Everything degrades gracefully when a site disables one of them.
 
+## Compatibility
+
+Works with stock Slurm 20.11 or newer, whatever your login shell. Slurm may come from a `module load slurm` or a login profile, and the extension ignores personal Slurm settings such as `SLURM_TIME_FORMAT`. Where a cluster restricts something, the view says why instead of staying empty. This covers hidden jobs or fairshare (`PrivateData`), first-come-first-served scheduling, missing start estimates, and live metrics not being allowed.
+
+Known limits:
+
+- Federated / multi-cluster setups (`sbatch -M`): only the cluster the login node belongs to is shown. Add one SSH alias per cluster instead.
+- GPUs must be configured as the `gpu` GRES (typed, untyped and MIG all work). Shards, MPS and site-specific GRES names show no GPU figures.
+- Live CPU / RAM in the job detail needs `srun --overlap` from the login node (Slurm 20.11 or newer), and is only available for your own jobs.
+
 ## Development
 
 ```bash

@@ -11,6 +11,9 @@
 - Every screen now refreshes silently in the background
 - Leaner rows, menu bar and cluster list: less text, no repeated facts, consistent date and duration formats
 - Works on cloud-provisioned clusters that hide nodes from `scontrol show node` or reject `squeue -w`
+- **Works on more clusters**: Slurm provided via `module load`, any login shell, user-set `SLURM_TIME_FORMAT` / `SQUEUE_*` variables, chatty shell startup files, and job names containing `|` or spaces
+- Features a cluster doesn't support now say why (hidden jobs, no fairshare, no start estimates, live metrics unavailable) instead of staying blank
+- Fixed live metrics leaving a monitoring step running in the job after closing its detail view
 - Removed the built-in log reader
 
 ## [Live Job View & Utilization] - 2026-06-16

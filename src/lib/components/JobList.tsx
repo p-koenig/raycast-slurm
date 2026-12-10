@@ -22,6 +22,8 @@ import { jobRowAccessories } from "../row-ui";
 import { type JobUsage } from "../job-usage";
 import { type QueueSnapshot, dependencyTargets, queueStanding, userStanding } from "../queue";
 import { estStartOf } from "../use-queues";
+import { type SitePolicy } from "../site";
+import { hiddenJobsNote } from "../explain";
 import { ClusterAuthRow } from "./ClusterAuthRow";
 import { JobDetailView } from "./JobDetailView";
 import { ClusterFilterDropdown, FILTER_ALL, applyClusterFilter, partitionsByCluster } from "./ClusterFilter";
@@ -41,6 +43,8 @@ type JobListProps = {
   usage: Record<string, Record<string, JobUsage>>;
   /** Queue snapshots for clusters with pending jobs (queue.ts). */
   queues: Record<string, QueueSnapshot | undefined>;
+  /** Cluster settings, to explain data a cluster hides (site.ts). */
+  policies?: Record<string, SitePolicy | null>;
   isLoading: boolean;
   revalidate: () => void;
   /** Changes when the dataset changes, to reset pagination. */
@@ -59,6 +63,7 @@ export function JobList({
   users,
   usage,
   queues,
+  policies = {},
   isLoading,
   revalidate,
   resetKey,
@@ -123,7 +128,7 @@ export function JobList({
         const me = users[host];
         const subtitle = [
           `${matchesPerHost.get(host) ?? 0} jobs`,
-          mode === "mine" ? fairshareSummary(queue, me ?? "") : "",
+          mode === "mine" ? fairshareSummary(queue, me ?? "") : (hiddenJobsNote(policies[host]) ?? ""),
         ]
           .filter(Boolean)
           .join(" · ");

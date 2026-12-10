@@ -23,6 +23,7 @@
 
 import { runSsh } from "./ssh";
 import { shellQuote } from "./shell";
+import { splitRow } from "./rows";
 
 export type PendingJob = {
   jobId: string; // squeue %i
@@ -68,6 +69,7 @@ export type QueueSnapshot = {
   fairshare: Record<string, number>; // user → best FairShare (0..1) over their associations. Plain record: survives useCachedPromise's JSON cache.
   fairshareByAssoc: Record<string, number>; // "account|user" → FairShare
   factors: PriorityFactors | null; // only when a jobId was asked for
+  fairshareError: string | null; // first line sshare printed when it produced no rows (missing, refused, no accounting)
 };
 
 const PEND_FMT = "%i|%u|%P|%j|%Q|%r|%S|%Y|%E|%b|%a|%q";
@@ -78,10 +80,12 @@ const SPRIO_FMT = "%i|%Y|%A|%F|%Q|%P|%J|%N";
 // command prefix, and every other squeue-first command is already taken.
 // `|| true` on the optional tools: sshare/sprio are absent or refused on some
 // sites (no accounting storage, priority/basic), and that must degrade to "no
-// fairshare / no breakdown" instead of failing the whole call.
+// fairshare / no breakdown" instead of failing the whole call. sshare's stderr
+// is kept (2>&1): with -P every data row contains `|`, so any line without one
+// is its error message, which the job detail turns into an explanation.
 export function queueSnapshotCmd(opts: { jobId?: string; withRunning?: boolean }): string {
   const parts = [
-    `sshare -h -P -a -o Account,User,FairShare 2>/dev/null || true`,
+    `sshare -h -P -a -o Account,User,FairShare 2>&1 || true`,
     `echo '---QPEND---'`,
     `squeue -h -t PENDING --sort=-p,i -o ${shellQuote(PEND_FMT)}`,
   ];
@@ -117,7 +121,12 @@ export function parseQueueSnapshot(out: string, jobId?: string): QueueSnapshot {
 
   const fairshare: Record<string, number> = {};
   const fairshareByAssoc: Record<string, number> = {};
+  const shareErrors: string[] = [];
   for (const line of lines(shareBlock)) {
+    if (!line.includes("|")) {
+      shareErrors.push(line.trim());
+      continue;
+    }
     // Account names come indented by tree depth; parent (account) rows have an
     // empty User and are skipped.
     const [account, user, fs] = line.split("|").map((s) => s.trim());
@@ -128,7 +137,7 @@ export function parseQueueSnapshot(out: string, jobId?: string): QueueSnapshot {
   }
 
   const pending = lines(block("QPEND")).map((l): PendingJob => {
-    const p = l.split("|");
+    const p = splitRow(l, 12, 3);
     return {
       jobId: p[0] ?? "",
       user: p[1] ?? "",
@@ -146,7 +155,7 @@ export function parseQueueSnapshot(out: string, jobId?: string): QueueSnapshot {
   });
 
   const running = lines(block("QRUN")).map((l): RunningJob => {
-    const p = l.split("|");
+    const p = splitRow(l, 8, 2);
     return {
       jobId: p[0] ?? "",
       user: p[1] ?? "",
@@ -168,7 +177,8 @@ export function parseQueueSnapshot(out: string, jobId?: string): QueueSnapshot {
     }
   }
 
-  return { pending, running, fairshare, fairshareByAssoc, factors };
+  const fairshareError = Object.keys(fairshareByAssoc).length ? null : (shareErrors[0] ?? null);
+  return { pending, running, fairshare, fairshareByAssoc, factors, fairshareError };
 }
 
 // ---------- derivations ----------

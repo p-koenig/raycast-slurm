@@ -6,6 +6,7 @@ import { fetchPerCluster } from "./lib/multi";
 import { usePoll } from "./lib/live";
 import { useJobsUsage } from "./lib/use-job-usage";
 import { useQueueSnapshots } from "./lib/use-queues";
+import { useSitePolicies } from "./lib/site";
 import { JobList } from "./lib/components/JobList";
 import { NoHostView } from "./lib/components/NoHostView";
 
@@ -34,6 +35,7 @@ export default function AllJobs() {
 
   const usage = useJobsUsage(results, users);
   const queues = useQueueSnapshots(results);
+  const policies = useSitePolicies(hosts);
 
   if (!hostsLoading && hosts.length === 0) return <NoHostView />;
 
@@ -44,6 +46,7 @@ export default function AllJobs() {
       users={users}
       usage={usage}
       queues={queues}
+      policies={policies}
       // Spinner only for the first load; background ticks update silently.
       isLoading={hostsLoading || (jobsLoading && !results)}
       revalidate={revalidate}

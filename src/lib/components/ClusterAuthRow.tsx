@@ -14,6 +14,7 @@ const ICON_BY_KIND: Record<SshErrorKind, IconSpec> = {
   timeout: { source: Icon.Clock, tintColor: Color.Orange },
   network: { source: Icon.WifiDisabled, tintColor: Color.Red },
   "remote-cmd": { source: Icon.ExclamationMark, tintColor: Color.Red },
+  "slurm-missing": { source: Icon.Terminal, tintColor: Color.Orange },
   unknown: { source: Icon.ExclamationMark, tintColor: Color.Red },
 };
 

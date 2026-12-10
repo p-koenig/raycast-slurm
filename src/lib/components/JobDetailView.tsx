@@ -48,6 +48,9 @@ import {
   parseSlurmDateTime,
   stateColor,
 } from "../format";
+import { type SitePolicy, useSitePolicies } from "../site";
+import { fairshareNote, metricsErrorText, noStartReason } from "../explain";
+import { NOT_FOUND_MARK, OUT_MARK, unwrapStderr } from "../remote";
 
 // Shared job detail used by My Jobs, All Jobs and the node drill-down.
 //
@@ -80,6 +83,7 @@ export function JobDetailView({ host, jobId, owned = false }: { host: string; jo
   const {
     data: queue,
     isLoading: queueLoading,
+    error: queueError,
     revalidate: revalidateQueue,
   } = useCachedPromise(
     (h: string, id: string) => fetchQueueSnapshot(h, { jobId: id, withRunning: true }),
@@ -93,6 +97,8 @@ export function JobDetailView({ host, jobId, owned = false }: { host: string; jo
   usePoll(revalidateQueue, 30_000, pending);
 
   const utilization = useUtilization(host, jobId, running, owned);
+  // Cluster settings, only to explain data the cluster doesn't provide.
+  const policy = useSitePolicies([host])[host] ?? null;
 
   const displayId = fields ? displayJobId(fields, jobId) : jobId;
   const user = userName(fields?.UserId);
@@ -111,6 +117,8 @@ export function JobDetailView({ host, jobId, owned = false }: { host: string; jo
         owned,
         now,
         queueLoading,
+        queueError: queueError?.message ?? null,
+        policy,
         utilization,
       });
 
@@ -164,6 +172,8 @@ function buildMarkdown({
   owned,
   now,
   queueLoading,
+  queueError,
+  policy,
   utilization,
 }: {
   fields: Record<string, string>;
@@ -175,6 +185,8 @@ function buildMarkdown({
   owned: boolean;
   now: number;
   queueLoading: boolean;
+  queueError: string | null;
+  policy: SitePolicy | null;
   utilization: Utilization;
 }): string {
   const parts = [`### ${escapeMd(fields.JobName || `Job ${jobId}`)}`];
@@ -188,7 +200,8 @@ function buildMarkdown({
   if (!pending) return parts.join("\n\n");
 
   if (!queue) {
-    parts.push(queueLoading ? "_Loading queue…_" : "_Queue information unavailable._");
+    const why = queueError ? `: ${escapeMd(queueError.split("\n")[0])}` : ".";
+    parts.push(queueLoading ? "_Loading queue…_" : `_Queue information unavailable${why}_`);
     return parts.join("\n\n");
   }
 
@@ -205,8 +218,10 @@ function buildMarkdown({
   // fairshare when that's what holds it back.
   const deps = dependencyTargets(queue, job.dependency);
   const start = parseSlurmDateTime(job.estStart);
-  if (!start) parts.push("**No start estimate yet**");
-  else if (start.getTime() - now < 60_000) parts.push("**Should start any moment**");
+  if (!start) {
+    const why = noStartReason(policy);
+    parts.push(why ? `**No start estimate** · _${why}_` : "**No start estimate yet**");
+  } else if (start.getTime() - now < 60_000) parts.push("**Should start any moment**");
   else parts.push(`**Expected to start ${formatRelative(start, now)}** · ${formatAbsolute(start, now)}`);
 
   if (deps.length) {
@@ -233,8 +248,13 @@ function buildMarkdown({
     }),
   );
 
-  const fs = fairshareSection(queue, [...standing.ahead, job, ...standing.behind], job);
+  const line = [...standing.ahead, job, ...standing.behind];
+  const fs = fairshareSection(queue, line, job);
   if (fs) parts.push(listChart([fs], { appearance: environment.appearance, title: "Fairshare" }));
+  else {
+    const note = fairshareNote(queue, policy, line, job);
+    if (note) parts.push(`_${note}_`);
+  }
   return parts.join("\n\n");
 }
 
@@ -452,7 +472,7 @@ type Utilization =
       gpus: GpuUtilRow[];
       vramTotalGiB: number | null;
       blindNodes: string[];
-      host: { cpu: number | null; ram: number | null } | "starting" | null; // null = not available (not your job)
+      host: { cpu: number | null; ram: number | null } | "starting" | { unavailable: string } | null; // null = not available (not your job)
     };
 
 function useUtilization(host: string, jobId: string, running: boolean, owned: boolean): Utilization {
@@ -479,7 +499,7 @@ function useUtilization(host: string, jobId: string, running: boolean, owned: bo
 
   const hostStats = (): Extract<Utilization, { kind: "ok" }>["host"] => {
     if (!owned) return null;
-    if (!samples.length) return "starting";
+    if (!samples.length) return error ? { unavailable: metricsErrorText(error) } : "starting";
     return {
       cpu: windowAvg(samples, sinceWindow, (s) => s.cpu),
       ram: windowAvg(samples, sinceWindow, (s) => s.ram),
@@ -514,7 +534,7 @@ function useUtilization(host: string, jobId: string, running: boolean, owned: bo
     return { kind: "unavailable", text: "Live utilization is only available for your own jobs on this cluster." };
   if (!samples.length) {
     return error
-      ? { kind: "unavailable", text: `Metrics stream failed: ${error.split("\n")[0]}` }
+      ? { kind: "unavailable", text: metricsErrorText(error) }
       : { kind: "loading", text: "Starting metrics stream…" };
   }
   return {
@@ -551,13 +571,16 @@ function utilizationMarkdown(u: Utilization): string {
     memoryText: g.vramUsedGiB != null && total != null ? `${Math.round(g.vramUsedGiB)} / ${total} GB` : undefined,
   }));
   const host: ChartRow | null =
-    u.host && u.host !== "starting" ? { label: "CPU / RAM", compute: u.host.cpu, memory: u.host.ram } : null;
+    u.host && u.host !== "starting" && !("unavailable" in u.host)
+      ? { label: "CPU / RAM", compute: u.host.cpu, memory: u.host.ram }
+      : null;
   if (rows.length || host) {
     parts.push(
       utilizationChart(rows, { appearance: environment.appearance, host, title: `Utilization · ${u.source}` }),
     );
   }
   if (u.host === "starting") parts.push("_CPU / RAM: starting metrics stream…_");
+  else if (u.host && "unavailable" in u.host) parts.push(`_CPU / RAM: ${u.host.unavailable}_`);
   return parts.join("\n\n");
 }
 
@@ -608,9 +631,18 @@ function useJobMetrics(host: string, jobId: string, enabled: boolean) {
       setSamples((prev) => [...prev, ...parsed].slice(-MAX_SAMPLES));
       setStats((prev) => accumulate(prev, parsed));
     });
+    // Before the marker, stderr is the user's startup files talking, never an
+    // srun failure; if the marker never comes, the SSH call itself failed.
+    let stderr = "";
     proc.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString().trim();
+      stderr += chunk.toString();
+      if (!stderr.includes(OUT_MARK)) return;
+      const text = unwrapStderr(stderr).trim();
       if (text) setError(text);
+    });
+    proc.on("close", () => {
+      if (stderr.includes(NOT_FOUND_MARK)) setError("srun: command not found");
+      else if (!stderr.includes(OUT_MARK) && stderr.trim()) setError(stderr.trim());
     });
     // Re-render every second so the trailing window slides and grows live.
     const tick = setInterval(() => setNow(Date.now()), 1000);

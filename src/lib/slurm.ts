@@ -2,6 +2,7 @@ import { ChildProcess } from "node:child_process";
 import { runSsh, spawnSsh } from "./ssh";
 import { SshError } from "./errors";
 import { shellQuote } from "./shell";
+import { splitRow } from "./rows";
 import { expandHostlist } from "./hostlist";
 
 function splitOnSentinel(s: string, sentinel: string): [string, string] {
@@ -155,7 +156,7 @@ export async function listJobsBrief(host: string, user: string): Promise<Job[]> 
 }
 
 function parseJobRow(row: string): Job {
-  const p = row.split("|");
+  const p = splitRow(row, 10, 2);
   return {
     jobId: p[0] ?? "",
     partition: p[1] ?? "",
@@ -196,7 +197,7 @@ function parseJobsWithAllocTres(out: string, parseRow: (row: string) => Job): Jo
 }
 
 function parseAllJobRow(row: string): Job {
-  const p = row.split("|");
+  const p = splitRow(row, 11, 2);
   return {
     jobId: p[0] ?? "",
     partition: p[1] ?? "",
@@ -281,12 +282,11 @@ async function listNodeJobsByNodeList(host: string, node: string): Promise<NodeJ
     `squeue -h -t RUNNING -O ${shellQuote(ALLOC_TRES_FMT)}`;
   const out = await runSsh(host, cmd);
   const [primary, allocBlock = ""] = splitOnSentinel(out, "---ALLOC---");
-  // parseNodeJobRow reads fields 0..8, so the appended %N is ignored by it and
-  // read separately here.
-  const rows = parseRows(primary, (row) => ({
-    job: parseNodeJobRow(row),
-    nodes: expandHostlist(row.split("|")[9] ?? ""),
-  }));
+  // The appended %N is the 10th field; the first nine are the usual node-job row.
+  const rows = parseRows(primary, (row) => {
+    const p = splitRow(row, 10, 2);
+    return { job: nodeJobFromFields(p), nodes: expandHostlist(p[9] ?? "") };
+  });
   const onNode = rows.filter((r) => r.nodes.includes(node)).map((r) => r.job);
   return joinAlloc(onNode, allocBlock);
 }
@@ -297,7 +297,10 @@ function isInvalidNodeName(err: unknown): boolean {
 }
 
 function parseNodeJobRow(row: string): NodeJob {
-  const p = row.split("|");
+  return nodeJobFromFields(splitRow(row, 9, 2));
+}
+
+function nodeJobFromFields(p: string[]): NodeJob {
   return {
     jobId: p[0] ?? "",
     user: p[1] ?? "",
@@ -323,7 +326,8 @@ export function scontrolJobId(jobId: string): string {
 
 export async function showJob(host: string, jobId: string): Promise<JobDetail> {
   const raw = await runSsh(host, `scontrol show job ${shellQuote(scontrolJobId(jobId))}`);
-  const fields = tokenizeKv(raw);
+  // Free-text values (JobName, Command, WorkDir, Comment) may contain spaces.
+  const fields = tokenizeKv(raw, { spacedValues: true });
   return { raw, fields };
 }
 
@@ -383,8 +387,13 @@ function numOr(v: string | undefined, fallback: number): number {
 /**
  * Parse `Key=Value` tokens out of a whitespace-separated line, handling
  * quoted Reason="..." values. Ignores tokens without an `=`.
+ *
+ * With `spacedValues`, a bare word following a value (no `=` in it) continues
+ * that value — `scontrol show job` prints `JobName=train my model` unquoted.
+ * A value that itself contains " word=…" can't be told apart from a new key and
+ * is cut there; that's the trade-off of an unquoted format.
  */
-function tokenizeKv(line: string): Record<string, string> {
+export function tokenizeKv(line: string, opts: { spacedValues?: boolean } = {}): Record<string, string> {
   const out: Record<string, string> = {};
   let i = 0;
   const n = line.length;
@@ -411,6 +420,18 @@ function tokenizeKv(line: string): Record<string, string> {
       const start = i;
       while (i < n && !/\s/.test(line[i])) i++;
       value = line.slice(start, i);
+      while (opts.spacedValues) {
+        // Only spaces/tabs continue a value; a newline always starts a new field.
+        let j = i;
+        while (j < n && (line[j] === " " || line[j] === "\t")) j++;
+        if (j === i || j >= n || line[j] === "\n") break;
+        let k = j;
+        while (k < n && !/\s/.test(line[k])) k++;
+        const word = line.slice(j, k);
+        if (word.includes("=")) break;
+        value += ` ${word}`;
+        i = k;
+      }
     }
     if (!(key in out)) out[key] = value;
   }
@@ -459,6 +480,16 @@ export function streamJobMetrics(host: string, jobId: string): ChildProcess {
   // hops untouched (base64 has no shell-special characters).
   const b64 = Buffer.from(METRICS_SCRIPT).toString("base64");
   const inner = `echo ${b64} | base64 -d | bash`;
-  const cmd = `srun --jobid=${shellQuote(jobId)} --overlap -n1 bash -c ${shellQuote(inner)}`;
+  const srun = `srun --jobid=${shellQuote(jobId)} --overlap -n1 bash -c ${shellQuote(inner)}`;
+  // Closing the SSH channel does not stop srun (no tty, so no SIGHUP), which left
+  // monitoring steps running inside the job after the view closed. So srun runs
+  // in the background while a watcher reads the channel's stdin (kept open by
+  // spawnSsh): EOF means we disconnected, and the watcher stops srun — which
+  // forwards the SIGTERM and ends the step. fd 3 carries stdin past `&`, which
+  // POSIX sh would otherwise point at /dev/null.
+  const cmd =
+    `exec 3<&0; ${srun} </dev/null & p=$!; ` +
+    `(cat <&3 >/dev/null; kill $p 2>/dev/null) >/dev/null 2>&1 & w=$!; ` +
+    `wait $p; s=$?; kill $w 2>/dev/null; exit $s`;
   return spawnSsh(host, cmd);
 }
