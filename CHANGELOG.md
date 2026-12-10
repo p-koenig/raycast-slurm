@@ -7,7 +7,7 @@
 - **Time left / time to start** instead of elapsed time in the job lists and the menu bar
 - **One-screen job detail**: no tabs and no scrolling; running jobs show a per-GPU utilization chart (plus CPU / RAM)
 - **Cluster and node charts**: HPC Util gains a per-cluster Overview with a chart of every node; HPC Info shows per-node allocation for each node type
-- Node rows colour GPUs by availability (all / some / none allocated)
+- Node rows color GPUs by availability (all / some / none allocated)
 - Every screen now refreshes silently in the background
 - Leaner rows, menu bar and cluster list: less text, no repeated facts, consistent date and duration formats
 - Works on cloud-provisioned clusters that hide nodes from `scontrol show node` or reject `squeue -w`
