@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Action, ActionPanel, Color, Detail, Icon, LaunchType, List, launchCommand, useNavigation } from "@raycast/api";
+import { Action, ActionPanel, Color, Detail, Icon, List, useNavigation } from "@raycast/api";
 import { useCachedPromise } from "@raycast/utils";
 import { listNodes, type SlurmNode } from "./lib/slurm";
 import { formatBytesMB, gpuCountFromGres, gpuModelFromGres } from "./lib/format";
@@ -12,6 +12,7 @@ import {
   applyClusterFilter,
   partitionsByCluster,
 } from "./lib/components/ClusterFilter";
+import { NoHostView } from "./lib/components/NoHostView";
 
 type Group = {
   key: string;
@@ -29,7 +30,7 @@ export default function Resources() {
   const { hosts, isLoading: hostsLoading } = useActiveHosts();
   const [filter, setFilter] = useState<string>(FILTER_ALL);
 
-  const hostsKey = hosts.join("|");
+  const hostsKey = useMemo(() => JSON.stringify(hosts), [hosts]);
 
   const {
     data: results,
@@ -37,7 +38,7 @@ export default function Resources() {
     revalidate,
   } = useCachedPromise(
     async (key: string) => {
-      const list = key.split("|").filter(Boolean);
+      const list = (JSON.parse(key) as string[]).filter(Boolean);
       return fetchPerCluster<SlurmNode[]>(list, (h) => listNodes(h));
     },
     [hostsKey],
@@ -189,25 +190,4 @@ function groupNodes(nodes: SlurmNode[]): Group[] {
     if (b.memMB !== a.memMB) return b.memMB - a.memMB;
     return b.cpuTot - a.cpuTot;
   });
-}
-
-function NoHostView() {
-  return (
-    <List>
-      <List.EmptyView
-        title="No active clusters"
-        description="Select one or more clusters first."
-        icon={Icon.Plug}
-        actions={
-          <ActionPanel>
-            <Action
-              title="Open Select Cluster"
-              icon={Icon.List}
-              onAction={() => launchCommand({ name: "select-cluster", type: LaunchType.UserInitiated })}
-            />
-          </ActionPanel>
-        }
-      />
-    </List>
-  );
 }

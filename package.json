@@ -2,16 +2,19 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "slurm",
   "title": "Slurm",
-  "description": "Manage Slurm jobs and check ressource utilization on multiple clusters using SSH.",
+  "description": "Monitor Slurm HPC jobs across multiple clusters over SSH, cancel jobs, view node CPU, memory and GPU utilization, and show job counts in the menu bar.",
   "icon": "icon.png",
   "author": "p-koenig",
   "license": "MIT",
-  "categories": ["Developer Tools", "System"],
+  "categories": [
+    "Developer Tools",
+    "System"
+  ],
   "preferences": [
     {
       "name": "controlPersist",
-      "title": "Control Persist",
-      "description": "OpenSSH ControlPersist value (e.g. 10m, 1h).",
+      "title": "Session Timeout",
+      "description": "SSH timeout value (e.g. 10m, 1h, 24h).",
       "type": "textfield",
       "required": false,
       "default": "12h"
@@ -56,26 +59,26 @@
     },
     {
       "name": "select-cluster",
-      "title": "Select Cluster",
+      "title": "Select Clusters",
       "subtitle": "Slurm",
-      "description": "Select the active SSH hosts and authentiate.",
+      "description": "Select the active SSH hosts and authenticate.",
       "mode": "view"
     }
   ],
   "dependencies": {
-    "@raycast/api": "^1.104.0",
-    "@raycast/utils": "^2.2.0",
-    "fast-glob": "^3.3.2",
+    "@raycast/api": "^1.104.19",
+    "@raycast/utils": "^2.2.6",
+    "fast-glob": "^3.3.3",
     "ssh-config": "^5.1.0"
   },
   "devDependencies": {
-    "@raycast/eslint-config": "^2.0.4",
-    "@types/node": "^22.10.0",
-    "@types/react": "^19.0.0",
-    "eslint": "^9.0.0",
-    "prettier": "^3.3.0",
-    "react": "^19.0.0",
-    "typescript": "^5.6.0"
+    "@raycast/eslint-config": "^2.1.1",
+    "@types/node": "^25.9.3",
+    "@types/react": "^19.2.17",
+    "eslint": "^10.4.1",
+    "prettier": "^3.8.4",
+    "react": "^19.2.7",
+    "typescript": "^6.0.3"
   },
   "scripts": {
     "build": "ray build -o dist",
@@ -84,5 +87,13 @@
     "lint": "ray lint",
     "typecheck": "tsc --noEmit",
     "publish": "npx @raycast/api@latest publish"
+  },
+  "platforms": [
+    "macOS"
+  ],
+  "overrides": {
+    "brace-expansion@1": "1.1.21",
+    "brace-expansion@2": "2.1.7",
+    "brace-expansion@5": "5.0.12"
   }
 }
