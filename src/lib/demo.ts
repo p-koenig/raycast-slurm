@@ -83,6 +83,7 @@ type MockJob = {
   reasonOrNodeList: string;
   user: string;
   tres: string; // AllocTRES, surfaces in the right-hand column of the job row
+  dependency?: string; // squeue %E / scontrol Dependency=, e.g. "afterok:145812(unfulfilled)"
 };
 
 type MockNode = {
@@ -103,6 +104,24 @@ type MockNode = {
 };
 
 // ---------- phoenix: GPU cluster, 16 nodes ----------
+
+// A pending job waiting in the shared `gpu` line. Keeps the queue deep enough
+// that the job detail's queue strip and fairshare chart look like a real cluster.
+function queued(jobId: string, user: string, name: string, gpus: number, reason = "Priority"): MockJob {
+  return {
+    jobId,
+    partition: "gpu",
+    name,
+    state: "PENDING",
+    elapsed: "0:00",
+    timeLimit: "12:00:00",
+    nodes: "1",
+    cpus: String(8 * gpus),
+    reasonOrNodeList: `(${reason})`,
+    user,
+    tres: `cpu=${8 * gpus},mem=${64 * gpus}G,node=1,gres/gpu=${gpus},gres/gpu:a100=${gpus}`,
+  };
+}
 
 // Authored by hand so screenshots are deterministic. Mix of states/users/GPUs.
 const PHOENIX_JOBS: MockJob[] = [
@@ -214,6 +233,23 @@ const PHOENIX_JOBS: MockJob[] = [
     user: DEMO_USER,
     tres: "cpu=4,mem=32G,node=1,gres/gpu=1,gres/gpu:a100=1",
   },
+  queued("145850", DEMO_USER, "sweep_lr_008", 1),
+  // Waits for the sd3 finetune to finish: the job detail's "Waiting for" chart
+  // and the list's "after 145812" chip.
+  {
+    jobId: "145853",
+    partition: "gpu",
+    name: "sd3_eval",
+    state: "PENDING",
+    elapsed: "0:00",
+    timeLimit: "3:00:00",
+    nodes: "1",
+    cpus: "8",
+    reasonOrNodeList: "(Dependency)",
+    user: DEMO_USER,
+    tres: "cpu=8,mem=64G,node=1,gres/gpu=1,gres/gpu:a100=1",
+    dependency: "afterok:145812(unfulfilled)",
+  },
   // A still-pending array, throttled to one task at a time: its `%i` is the
   // bracketed range `145851_[3-64%1]`. scontrol's job-id parser rejects that
   // syntax, so the detail view must drill down via the base array id 145851
@@ -310,6 +346,13 @@ const PHOENIX_JOBS: MockJob[] = [
     user: "k.nakamura",
     tres: "cpu=16,mem=128G,node=1,gres/gpu=4,gres/gpu:h100=4",
   },
+  queued("145834", "alice.chen", "dalle3_eval", 2),
+  queued("145836", "a.okafor", "mamba_ablation", 1),
+  queued("145841", "bob.park", "whisper_large", 4),
+  queued("145844", "l.meyer", "graph_transformer", 2),
+  queued("145846", "c.dubois", "qwen_dpo_v2", 1),
+  queued("145852", "g.nikolov", "esm_embed", 1),
+  queued("145848", "alice.chen", "dalle3_ablation", 1, "QOSMaxGRESPerUser"),
 ];
 
 const PHOENIX_NODES: MockNode[] = [
@@ -1358,7 +1401,7 @@ function jobDetail(host: string, jobId: string): string {
     `JobId=${displayJobId} JobName=${j.name}`,
     arrayLine + `   UserId=${j.user}(1000) GroupId=${j.user}(1000) MCS_label=N/A`,
     `   Priority=4294901758 Nice=0 Account=research QOS=normal`,
-    `   JobState=${j.state} Reason=${pending ? j.reasonOrNodeList.replace(/[()]/g, "") : "None"} Dependency=(null)`,
+    `   JobState=${j.state} Reason=${pending ? j.reasonOrNodeList.replace(/[()]/g, "") : "None"} Dependency=${j.dependency ?? "(null)"}`,
     `   Requeue=1 Restarts=0 BatchFlag=1 Reboot=0 ExitCode=0:0`,
     `   RunTime=${j.elapsed} TimeLimit=${j.timeLimit} TimeMin=N/A`,
     `   SubmitTime=${slurmIso(submitMs)} EligibleTime=${slurmIso(submitMs)}`,
@@ -1455,12 +1498,17 @@ function buildQueueResponse(host: string, cmd: string): string {
   const running = jobs.filter((j) => j.state === "RUNNING");
   const runEnd = (j: MockJob) => now + (durationSeconds(j.timeLimit) - durationSeconds(j.elapsed)) * 1000;
 
+  // Estimated starts spread over the next day in priority order, per partition,
+  // with one backfill case (the 5th job in line fits a gap and starts earlier)
+  // so the queue strip shows that order and start can disagree.
+  const START_MIN = [25, 70, 160, 185, 40, 270, 418, 577, 690, 820, 1010, 1240];
+  const rankInPart = new Map<string, number>();
   const pendRows = pend.map(({ j, reason, priority, qos }, i) => {
     const competing = reason === "Priority" || reason === "Resources";
-    // Earmark the node of the soonest-ending running job in the same partition
-    // so the "freeing resources" derivation has something to find.
+    const rank = competing ? (rankInPart.get(j.partition) ?? 0) : -1;
+    if (competing) rankInPart.set(j.partition, rank + 1);
     const donor = running.filter((r) => r.partition === j.partition).sort((a, b) => runEnd(a) - runEnd(b))[i % 2];
-    const start = competing && donor ? slurmIso(runEnd(donor) + 60_000 * i) : "N/A";
+    const start = competing ? slurmIso(now + (START_MIN[rank] ?? 1440 + rank * 60) * 60_000) : "N/A";
     const sched = competing && donor ? donor.reasonOrNodeList : "(null)";
     return [
       j.jobId,
@@ -1471,7 +1519,7 @@ function buildQueueResponse(host: string, cmd: string): string {
       reason,
       start,
       sched,
-      "(null)",
+      j.dependency ?? "(null)",
       tresGpu(j.tres) || "N/A",
       demoAccount(j.user),
       qos,

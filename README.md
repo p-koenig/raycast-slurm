@@ -44,35 +44,21 @@ Nothing is installed on the cluster. The extension runs stock Slurm commands (`s
 | ------------------- | ------- | ---------------------------------------------------------------------------------------- |
 | **Session Timeout** | `12h`   | How long the SSH connection stays open after the last command (OpenSSH `ControlPersist`) |
 
-## How It Works
+## Good to Know
 
-- **One SSH connection per cluster.** The extension opens an OpenSSH ControlMaster once and reuses it, so every view after the first loads instantly. **Select Clusters** toggles clusters without closing the connection; `⌘⇧X` (**Disconnect**) closes it.
-- **GPU usage** comes from `sstat` for your own jobs. Sites that run a GPU monitoring dashboard on the login node exposing `/api/nodes` and `/api/jobs` get utilization for everyone's jobs as well. Clusters without one simply show less.
-- **Queue insight** combines `squeue` (priority order, estimated start), `sshare` (fairshare per association) and `sprio`. Everything degrades gracefully when a site disables one of them.
+- **One SSH connection per cluster.** It is opened once and reused, so every view after the first loads instantly. `⌘⇧X` in **Select Clusters** disconnects.
+- **GPU usage** is shown for your own running jobs. If your cluster runs a GPU monitoring dashboard on the login node, you also see it for everyone's jobs.
+- **Live CPU and RAM** in the job detail are available for your own running jobs.
+- **When your cluster restricts something**, such as hiding other users' jobs or fairshare, or not publishing start estimates, the view says so instead of staying empty.
 
 ## Compatibility
 
-Works with stock Slurm 20.11 or newer, whatever your login shell. Slurm may come from a `module load slurm` or a login profile, and the extension ignores personal Slurm settings such as `SLURM_TIME_FORMAT`. Where a cluster restricts something, the view says why instead of staying empty. This covers hidden jobs or fairshare (`PrivateData`), first-come-first-served scheduling, missing start estimates, and live metrics not being allowed.
+Works with Slurm 20.11 or newer, including clusters where Slurm is loaded with `module load slurm`.
 
-Known limits:
+Not supported:
 
-- Federated / multi-cluster setups (`sbatch -M`): only the cluster the login node belongs to is shown. Add one SSH alias per cluster instead.
-- GPUs must be configured as the `gpu` GRES (typed, untyped and MIG all work). Shards, MPS and site-specific GRES names show no GPU figures.
-- Live CPU / RAM in the job detail needs `srun --overlap` from the login node (Slurm 20.11 or newer), and is only available for your own jobs.
-
-## Development
-
-```bash
-npm install
-npm run dev                         # live-reload in Raycast
-RAYCAST_SLURM_DEMO=1 npm run dev    # demo mode: fake clusters, no SSH
-npm run lint
-npm run build
-```
-
-Demo mode serves made-up clusters through the real parsers, so the whole UI can be explored without cluster access. [`CLAUDE.md`](CLAUDE.md) documents the architecture and the Slurm quirks the parsers handle.
-
-A native macOS menu-bar port lives in [p-koenig/slurmbar](https://github.com/p-koenig/slurmbar) (work in progress).
+- Federated multi-cluster setups (`sbatch -M`): only the login node's own cluster is shown. Add one SSH host per cluster instead.
+- GPUs configured as shards, MPS or a GRES not named `gpu`: these show no GPU figures.
 
 ## License
 

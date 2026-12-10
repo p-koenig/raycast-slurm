@@ -330,7 +330,12 @@ function endsIn(r: RunningJob, now: number): string {
 
 function endsAt(r: RunningJob, now: number): string {
   const end = parseSlurmDateTime(r.endTime);
-  return end ? formatAbsolute(end, now) : "";
+  if (!end) return "";
+  const abs = formatAbsolute(end, now);
+  // The chart's last column is narrow: within the coming week the weekday says
+  // enough ("Sun 00:35" rather than "Sun Dec 13 00:35").
+  const m = /^(\w{3}) \w{3} \d{1,2} (\d{2}:\d{2})$/.exec(abs);
+  return m && end.getTime() - now < 6 * 86_400_000 ? `${m[1]} ${m[2]}` : abs;
 }
 
 function dependencySection(deps: DependencyTarget[], now: number): ListSection {
