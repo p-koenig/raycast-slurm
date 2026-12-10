@@ -1,16 +1,5 @@
 import { useMemo, useState } from "react";
-import {
-  Action,
-  ActionPanel,
-  Color,
-  Detail,
-  Icon,
-  LaunchType,
-  List,
-  environment,
-  launchCommand,
-  useNavigation,
-} from "@raycast/api";
+import { Action, ActionPanel, Color, Detail, Icon, List, environment, useNavigation } from "@raycast/api";
 import { usePoll } from "./lib/live";
 import { useCachedPromise } from "@raycast/utils";
 import { listNodes, type SlurmNode } from "./lib/slurm";
@@ -26,6 +15,7 @@ import {
   applyClusterFilter,
   partitionsByCluster,
 } from "./lib/components/ClusterFilter";
+import { NoHostView } from "./lib/components/NoHostView";
 
 type Group = {
   key: string;
@@ -253,25 +243,4 @@ function groupNodes(nodes: SlurmNode[]): Group[] {
     if (b.memMB !== a.memMB) return b.memMB - a.memMB;
     return b.cpuTot - a.cpuTot;
   });
-}
-
-function NoHostView() {
-  return (
-    <List>
-      <List.EmptyView
-        title="No active clusters"
-        description="Pick one in Select Clusters."
-        icon={Icon.Plug}
-        actions={
-          <ActionPanel>
-            <Action
-              title="Open Select Clusters"
-              icon={Icon.List}
-              onAction={() => launchCommand({ name: "select-cluster", type: LaunchType.UserInitiated })}
-            />
-          </ActionPanel>
-        }
-      />
-    </List>
-  );
 }

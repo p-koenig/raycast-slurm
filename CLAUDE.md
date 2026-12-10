@@ -126,6 +126,8 @@ GPU counts are extracted from four different Slurm representations: `gres/gpu:<m
 
 ### React conventions
 
+- **My Jobs and All Jobs are one component**: `src/lib/components/JobList.tsx` (`mode: "mine" | "all"`) owns search, pagination, the cluster filter, sections and row actions; the two commands only fetch. `mode` decides the owner chip (all) vs. the queue chip and fairshare header (mine). Shared helpers live in `src/lib/jobs.ts` (state counts, search haystack) and `src/lib/components/NoHostView.tsx`. This split came from the Raycast store review — keep it rather than duplicating list code per command.
+
 - Data fetching is `useCachedPromise` from `@raycast/utils`, keyed on a stringified version of the inputs (e.g. `usersKey = "host1=user1|host2=user2"`). The key string is the dependency the cache compares on.
 - **Every screen updates live and silently.** Polling goes through `usePoll(tick, ms, enabled)` (`src/lib/live.ts`), which reads the callback through a ref so re-renders never restart the timer. Views pass `isLoading={isLoading && !data}` so the loading bar shows only on first load, and background fetches use `onError: () => {}` (first-load errors render in the view; a failed tick keeps the last good data). Intervals: 10 s job lists / node drill-down / GPU dashboard, 15 s running job detail and cluster connection state, 20 s usage + menu bar (while open), 30 s pending detail, queue snapshots, node views. Finished jobs stop polling.
 - Command subtitles (the tag shown in Raycast's root search) are updated via `updateCommandMetadata({ subtitle })` after each fetch — this is how the menu bar / job list show live counts without being open.

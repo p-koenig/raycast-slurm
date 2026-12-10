@@ -364,18 +364,18 @@ export function formatRelative(date: Date, nowMs = Date.now()): string {
 }
 
 // Absolute wall-clock time, 24 h, anchored to the nearest day name a person
-// would use: "Today 14:25", "Tomorrow 08:13", "Yesterday 23:02", "Thu 11 Dec
-// 08:13", and only outside the current year "11 Dec 2025 08:13".
+// would use: "Today 14:25", "Tomorrow 08:13", "Yesterday 23:02", "Thu Dec 11
+// 08:13", and only outside the current year "Dec 11 2025 08:13".
 export function formatAbsolute(date: Date, nowMs = Date.now()): string {
-  const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const time = date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
   const now = new Date(nowMs);
   const dayDiff = Math.round((startOfDay(date) - startOfDay(now)) / 86_400_000);
   if (dayDiff === 0) return `Today ${time}`;
   if (dayDiff === 1) return `Tomorrow ${time}`;
   if (dayDiff === -1) return `Yesterday ${time}`;
-  const dayMonth = date.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  const dayMonth = date.toLocaleDateString("en-US", { day: "numeric", month: "short" });
   if (date.getFullYear() !== now.getFullYear()) return `${dayMonth} ${date.getFullYear()} ${time}`;
-  const weekday = date.toLocaleDateString("en-GB", { weekday: "short" });
+  const weekday = date.toLocaleDateString("en-US", { weekday: "short" });
   return `${weekday} ${dayMonth} ${time}`;
 }
 

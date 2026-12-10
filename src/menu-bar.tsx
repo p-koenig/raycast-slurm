@@ -6,6 +6,7 @@ import { listJobsBrief, type Job } from "./lib/slurm";
 import { useActiveHosts, useSlurmUsers } from "./lib/session";
 import { fetchPerCluster } from "./lib/multi";
 import { openMasterInTerminal } from "./lib/ssh";
+import { countByState, formatMenuTitle } from "./lib/jobs";
 import { cleanReason, formatDuration, formatSlurmClock, parseSlurmDurationSeconds } from "./lib/format";
 
 export default function MenuBar() {
@@ -37,7 +38,7 @@ export default function MenuBar() {
   const clusters = results ?? [];
   const allJobs = clusters.flatMap((r) => (r.ok ? r.data : []));
   const counts = countByState(allJobs);
-  const title = formatTitle(counts);
+  const title = formatMenuTitle(counts);
   const anyError = clusters.some((r) => !r.ok);
   const tint = pickTint(counts, anyError);
   const hostsLabel = hosts.length > 0 ? hosts.join(", ") : "no cluster";
@@ -67,7 +68,10 @@ export default function MenuBar() {
       isLoading={isLoading}
     >
       {clusters.map((r) => (
-        <MenuBarExtra.Section key={r.host} title={r.ok ? `${r.host} · ${formatTitle(countByState(r.data))}` : r.host}>
+        <MenuBarExtra.Section
+          key={r.host}
+          title={r.ok ? `${r.host} · ${formatMenuTitle(countByState(r.data))}` : r.host}
+        >
           {r.ok ? (
             <>
               {renderJobs(r.data, "RUNNING", Color.Green)}
@@ -157,24 +161,6 @@ function menuSubtitle(j: Job): string {
   const el = parseSlurmDurationSeconds(j.elapsed);
   const lim = parseSlurmDurationSeconds(j.timeLimit);
   return el != null && lim ? `${formatDuration(Math.max(0, lim - el))} left` : formatSlurmClock(j.elapsed);
-}
-
-function countByState(jobs: Job[]): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const j of jobs) out[j.state] = (out[j.state] ?? 0) + 1;
-  return out;
-}
-
-function formatTitle(counts: Record<string, number>): string {
-  const r = counts.RUNNING ?? 0;
-  const p = counts.PENDING ?? 0;
-  const c = counts.COMPLETING ?? 0;
-  if (!r && !p && !c) return "idle";
-  const parts: string[] = [];
-  if (r) parts.push(`R${r}`);
-  if (p) parts.push(`P${p}`);
-  if (c) parts.push(`CG${c}`);
-  return parts.join("·");
 }
 
 function pickTint(counts: Record<string, number>, hasError: boolean): Color {

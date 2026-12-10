@@ -1,16 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  Action,
-  ActionPanel,
-  Color,
-  Detail,
-  Icon,
-  LaunchType,
-  List,
-  environment,
-  launchCommand,
-  useNavigation,
-} from "@raycast/api";
+import { Action, ActionPanel, Color, Detail, Icon, List, environment, useNavigation } from "@raycast/api";
 import { usePoll } from "./lib/live";
 import { useCachedPromise } from "@raycast/utils";
 import { listJobs, listNodes, type Job, type SlurmNode } from "./lib/slurm";
@@ -31,6 +20,7 @@ import {
   applyClusterFilter,
   partitionsByCluster,
 } from "./lib/components/ClusterFilter";
+import { NoHostView } from "./lib/components/NoHostView";
 
 // A large cluster can expose thousands of nodes. Render in bounded pages so the
 // List.Item tree can't exhaust the Raycast worker heap.
@@ -423,25 +413,4 @@ function buildNodeSet(jobs: Job[]): Set<string> {
     for (const n of expandHostlist(j.reasonOrNodeList)) set.add(n);
   }
   return set;
-}
-
-function NoHostView() {
-  return (
-    <List>
-      <List.EmptyView
-        title="No active clusters"
-        description="Pick one in Select Clusters."
-        icon={Icon.Plug}
-        actions={
-          <ActionPanel>
-            <Action
-              title="Open Select Clusters"
-              icon={Icon.List}
-              onAction={() => launchCommand({ name: "select-cluster", type: LaunchType.UserInitiated })}
-            />
-          </ActionPanel>
-        }
-      />
-    </List>
-  );
 }
